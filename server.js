@@ -1,30 +1,265 @@
 'use strict';
- 
-const express = require('express');
-const cors    = require('cors');
-const http    = require('http');
-const path    = require('path');
-const fs      = require('fs');
+
+const express    = require('express');
+const cors       = require('cors');
+const http       = require('http');
+const path       = require('path');
+const fs         = require('fs');
 const { Server } = require('socket.io');
 const { Pool }   = require('pg');
- 
+const WebSocket  = require('ws');
+
 const PORT = Number(process.env.PORT) || 3000;
 const app    = express();
 const server = http.createServer(app);
 const io     = new Server(server, { cors: { origin: '*' } });
- 
+
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
- 
+app.use(express.static(path.join(__dirname, 'public')));
+
+// ========================================
+// WEBRTC SCREEN SHARE SIGNALING (/ws)
+// ========================================
+
+const screenSessions = new Map();
+
+const wss = new WebSocket.Server({
+    noServer: true,
+    maxPayload: 64 * 1024
+});
+
+function wsSend(client, message) {
+    if (client && client.readyState === WebSocket.OPEN) {
+        client.send(JSON.stringify(message));
+    }
+}
+
+server.on('upgrade', (request, socket, head) => {
+    let pathname;
+
+    try {
+        pathname = new URL(
+            request.url,
+            `http://${request.headers.host || 'localhost'}`
+        ).pathname;
+    } catch {
+        socket.destroy();
+        return;
+    }
+
+    if (pathname !== '/ws') return;
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+    });
+});
+
+wss.on('connection', (ws) => {
+
+    let role = null;
+    let sessionCode = null;
+
+    ws.on('message', (raw) => {
+
+        let msg;
+
+        try {
+            msg = JSON.parse(raw.toString());
+        } catch {
+            wsSend(ws, {
+                type: 'error',
+                message: 'Invalid JSON'
+            });
+            return;
+        }
+
+        if (!role && msg.type === 'register-device') {
+
+            const code = String(msg.sessionCode || '');
+
+            if (!/^[A-HJ-NP-Z2-9]{10}$/.test(code)) {
+                wsSend(ws, {
+                    type: 'error',
+                    message: 'Invalid session code'
+                });
+                return;
+            }
+
+            let room = screenSessions.get(code);
+
+            if (!room) {
+                room = {
+                    device: null,
+                    viewer: null,
+                    deviceId: String(msg.deviceId || 'default')
+                };
+
+                screenSessions.set(code, room);
+            }
+
+            if (
+                room.device &&
+                room.device.readyState === WebSocket.OPEN
+            ) {
+                wsSend(ws, {
+                    type: 'error',
+                    message: 'Device already connected'
+                });
+                return;
+            }
+
+            role = 'device';
+            sessionCode = code;
+
+            room.device = ws;
+            room.deviceId = String(msg.deviceId || 'default');
+
+            wsSend(ws, {
+                type: 'registered',
+                deviceId: room.deviceId
+            });
+
+            if (
+                room.viewer &&
+                room.viewer.readyState === WebSocket.OPEN
+            ) {
+                wsSend(ws, {
+                    type: 'viewer-joined'
+                });
+            }
+
+            return;
+        }
+
+        if (!role && msg.type === 'join-viewer') {
+
+            const code = String(msg.sessionCode || '');
+
+            if (!/^[A-HJ-NP-Z2-9]{10}$/.test(code)) {
+                wsSend(ws, {
+                    type: 'error',
+                    message: 'Invalid session code'
+                });
+                return;
+            }
+
+            const room = screenSessions.get(code);
+
+            if (
+                !room ||
+                !room.device ||
+                room.device.readyState !== WebSocket.OPEN
+            ) {
+                wsSend(ws, {
+                    type: 'error',
+                    message: 'Device not connected'
+                });
+                return;
+            }
+
+            if (
+                room.viewer &&
+                room.viewer.readyState === WebSocket.OPEN
+            ) {
+                wsSend(ws, {
+                    type: 'error',
+                    message: 'Viewer already connected'
+                });
+                return;
+            }
+
+            role = 'viewer';
+            sessionCode = code;
+            room.viewer = ws;
+
+            wsSend(ws, {
+                type: 'joined',
+                deviceId: room.deviceId
+            });
+
+            wsSend(room.device, {
+                type: 'viewer-joined'
+            });
+
+            return;
+        }
+
+        if (!role || !sessionCode) return;
+
+        const room = screenSessions.get(sessionCode);
+
+        if (!room) return;
+
+        if (role === 'device') {
+
+            if (
+                ['offer', 'ice-candidate', 'status'].includes(msg.type)
+            ) {
+                wsSend(room.viewer, msg);
+            }
+
+            return;
+        }
+
+        if (role === 'viewer') {
+
+            if (
+                ['answer', 'ice-candidate', 'stop-share'].includes(msg.type)
+            ) {
+                wsSend(room.device, msg);
+            }
+        }
+    });
+
+    ws.on('close', () => {
+
+        if (!sessionCode) return;
+
+        const room = screenSessions.get(sessionCode);
+
+        if (!room) return;
+
+        if (role === 'device' && room.device === ws) {
+
+            room.device = null;
+
+            wsSend(room.viewer, {
+                type: 'device-left'
+            });
+
+        } else if (role === 'viewer' && room.viewer === ws) {
+
+            room.viewer = null;
+
+            wsSend(room.device, {
+                type: 'viewer-left'
+            });
+        }
+
+        if (!room.device && !room.viewer) {
+            screenSessions.delete(sessionCode);
+        }
+    });
+
+    ws.on('error', (error) => {
+        console.error('Screen signaling error:', error.message);
+    });
+});
+
+// ========================================
+// DATABASE & EXISTING ROUTES
+// ========================================
+
 const memoryHistory         = [];
 const monitorMemory         = {};
 const pendingCommandsMemory = {};
 const MAX_MEMORY_POINTS     = 2000;
 const MAX_HISTORY_LIMIT     = 5000;
- 
+
 let pool    = null;
 let dbReady = false;
- 
+
 if (process.env.DATABASE_URL) {
     pool = new Pool({
         connectionString: process.env.DATABASE_URL,
@@ -37,7 +272,7 @@ if (process.env.DATABASE_URL) {
 } else {
     console.warn('DATABASE_URL not set - using memory.');
 }
- 
+
 async function ensureDatabase() {
     if (dbReady) return true;
     if (!pool)   return false;
@@ -55,7 +290,7 @@ async function ensureDatabase() {
                 payload     JSONB NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS loc_time_idx ON location_points (recorded_at DESC);
- 
+
             CREATE TABLE IF NOT EXISTS monitor_snapshots (
                 id          BIGSERIAL PRIMARY KEY,
                 data_type   VARCHAR(20) NOT NULL,
@@ -64,7 +299,7 @@ async function ensureDatabase() {
                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             CREATE INDEX IF NOT EXISTS mon_type_idx ON monitor_snapshots (data_type, recorded_at DESC);
- 
+
             CREATE TABLE IF NOT EXISTS device_commands (
                 id          BIGSERIAL PRIMARY KEY,
                 command_id  VARCHAR(60) UNIQUE NOT NULL,
@@ -91,11 +326,11 @@ async function ensureDatabase() {
         return false;
     }
 }
- 
+
 io.on('connection',    socket => console.log('Dashboard connected:',    socket.id));
 io.on('connection',    socket => socket.on('disconnect', () => console.log('Dashboard disconnected:', socket.id)));
 ensureDatabase().catch(err => console.error('DB startup error:', err.message));
- 
+
 function validCoord(v, min, max) {
     if (v === null || v === undefined || v === '') return false;
     const n = Number(v);
@@ -199,7 +434,7 @@ function simplify(points, max) {
     const step = (points.length - 1) / (max - 1);
     return Array.from({ length: max }, (_, i) => points[Math.round(i * step)]);
 }
- 
+
 app.post('/location', async (req, res) => {
     try {
         const body = req.body || {};
@@ -214,7 +449,7 @@ app.post('/location', async (req, res) => {
         return res.status(503).json({ message: 'Could not save location.' });
     }
 });
- 
+
 app.post('/monitor', async (req, res) => {
     try {
         const { type, data, timestamp, deviceId = 'default' } = req.body || {};
@@ -238,7 +473,7 @@ app.post('/monitor', async (req, res) => {
         return res.status(500).json({ message: 'Monitor error.' });
     }
 });
- 
+
 app.get('/monitor-data', async (req, res) => {
     try {
         const deviceId = req.query.deviceId || 'default';
@@ -259,9 +494,9 @@ app.get('/monitor-data', async (req, res) => {
         return res.status(500).json({ message: 'Could not load monitor data.' });
     }
 });
- 
+
 const ALLOWED_ACTIONS = ['screenshot','camera_snapshot','start_audio','stop_audio','vibrate','get_status'];
- 
+
 app.post('/command', async (req, res) => {
     try {
         const { action, params = {}, deviceId = 'default' } = req.body || {};
@@ -295,7 +530,7 @@ app.post('/command', async (req, res) => {
         return res.status(500).json({ message: 'Command error.' });
     }
 });
- 
+
 app.get('/commands', async (req, res) => {
     try {
         const deviceId = req.query.deviceId || 'default';
@@ -321,7 +556,7 @@ app.get('/commands', async (req, res) => {
         return res.status(500).json({ message: 'Commands error.' });
     }
 });
- 
+
 app.post('/command-result', async (req, res) => {
     try {
         const { commandId, result, data, deviceId = 'default' } = req.body || {};
@@ -341,21 +576,21 @@ app.post('/command-result', async (req, res) => {
         return res.status(500).json({ message: 'Result error.' });
     }
 });
- 
+
 app.get('/latest', async (req, res) => {
     try {
         const h = await getHistory({ limit:1, from:null, to:null, deviceId:req.query.deviceId });
         return res.json(h[h.length-1] || null);
     } catch (err) { return res.status(503).json({ message: 'Could not load latest.' }); }
 });
- 
+
 app.get('/history', async (req, res) => {
     try {
         const h = await getHistory({ from:req.query.from, to:req.query.to, limit:req.query.limit, deviceId:req.query.deviceId });
         return res.json(h);
     } catch (err) { return res.status(503).json({ message: 'Could not load history.' }); }
 });
- 
+
 app.get('/matched-history', async (req, res) => {
     try {
         const history = await getHistory({ from:req.query.from, to:req.query.to, limit:req.query.limit||1000, deviceId:req.query.deviceId });
@@ -381,32 +616,38 @@ app.get('/matched-history', async (req, res) => {
             durationSeconds: result.matchings.reduce((s,m)=>s+Number(m.duration||0),0) });
     } catch (err) { return res.status(502).json({ matched:false, reason:'Road matching unavailable.' }); }
 });
- 
+
 app.get('/health', async (req, res) => {
     let database = 'not-configured';
     if (pool) database = await ensureDatabase() ? 'connected' : 'unavailable';
     return res.json({ status:'ok', database, storage:pool?'postgresql':'memory', uptimeSeconds:Math.round(process.uptime()), time:new Date().toISOString() });
 });
- 
-// Dashboard served from dashboard.html file — zero JS escaping issues
+
+// Dashboard served from dashboard.html file (and /viewer route for screen share viewer)
 app.get('/dashboard', (req, res) => {
     const dashPath = path.join(__dirname, 'dashboard.html');
     res.sendFile(dashPath);
 });
+app.get('/viewer', (req, res) => {
+    const publicViewer = path.join(__dirname, 'public', 'viewer.html');
+    if (fs.existsSync(publicViewer)) {
+        return res.sendFile(publicViewer);
+    }
+    return res.sendFile(path.join(__dirname, 'dashboard.html'));
+});
 app.get('/', (req, res) => { res.redirect('/dashboard'); });
- 
+
 app.use((err, req, res, next) => {
     console.error('Unhandled error:', err.message);
     if (res.headersSent) return next(err);
     res.status(500).json({ message: 'Internal server error.' });
 });
- 
+
 server.listen(PORT, '0.0.0.0', () => { console.log('Server running on port ' + PORT); });
- 
+
 async function shutdown() {
     server.close(async () => { try { if (pool) await pool.end(); } catch(e) {} process.exit(0); });
     setTimeout(() => process.exit(1), 10000).unref();
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT',  shutdown);
- 
