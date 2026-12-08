@@ -11,7 +11,8 @@
 body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,system-ui,sans-serif}
 button,input,select{font:inherit}
 button{cursor:pointer;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
-button:hover{border-color:var(--blue)}
+button:hover:not(:disabled){border-color:var(--blue)}
+button:disabled{opacity:.45;cursor:not-allowed}
 input,select{color:var(--text);background:#0b1424;border:1px solid var(--border);border-radius:9px;padding:10px;min-width:0}
 .topbar{padding:16px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:#101a2c;border-bottom:1px solid var(--border)}
 .brand{display:flex;align-items:center;gap:12px}
@@ -50,18 +51,22 @@ tr:last-child td{border-bottom:0}
 .cb{padding:14px;text-align:center;border-radius:12px;font-size:13px}
 .rb{background:#0b1424;border:1px solid var(--border);border-radius:10px;padding:12px;font-size:12px;color:var(--muted);min-height:80px;margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere}
 img.snap{max-width:100%;border-radius:10px;margin-top:10px;border:1px solid var(--border)}
-@media(max-width:850px){.layout{grid-template-columns:1fr}#map{height:55vh}}
+.share-box{max-width:960px}
+.share-code{letter-spacing:2px;text-transform:uppercase;font-weight:700;width:220px}
+video.screen-view{width:100%;max-height:72vh;background:#050913;border-radius:12px;border:1px solid var(--border);margin-top:10px;display:block}
+@media(max-width:850px){.layout{grid-template-columns:1fr}#map{height:55vh}.share-code{width:100%}}
 </style>
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><div class="logo">&#8984;</div><div><h1>Parental Control Center</h1><div class="sub">Location &#183; Monitor &#183; Commands</div></div></div>
+  <div class="brand"><div class="logo">&#8984;</div><div><h1>Parental Control Center</h1><div class="sub">Location &#183; Monitor &#183; Commands &#183; Screen Share</div></div></div>
   <div class="status"><span class="dot" id="dot"></span><span id="conn">Connecting...</span></div>
 </header>
 <nav class="tabs">
   <button class="tab active" onclick="showPage(event,'location')">&#128205; Location</button>
   <button class="tab" onclick="showPage(event,'monitor')">&#128203; Monitor</button>
   <button class="tab" onclick="showPage(event,'commands')">&#9889; Commands</button>
+  <button class="tab" onclick="showPage(event,'screenshare')">&#128250; Screen Share</button>
 </nav>
 <div id="page-location" class="page active">
   <div class="layout">
@@ -119,6 +124,20 @@ img.snap{max-width:100%;border-radius:10px;margin-top:10px;border:1px solid var(
     <div class="card"><div class="ct">Command history</div><div class="tw"><table><thead><tr><th>Time</th><th>Action</th><th>Result</th></tr></thead><tbody id="cmdHistory"><tr><td colspan="3">No commands yet</td></tr></tbody></table></div></div>
   </div>
 </div>
+<div id="page-screenshare" class="page">
+  <div class="share-box">
+    <div class="card">
+      <div class="ct">&#128250; Live Screen Share (Consented Session Code)</div>
+      <div class="acts" style="margin-bottom:8px">
+        <input id="sessionCodeInput" class="share-code" type="text" maxlength="10" placeholder="10-CHAR CODE">
+        <button class="primary" id="shareConnectBtn">Connect Viewer</button>
+        <button class="danger" id="shareStopBtn" disabled>Stop Sharing</button>
+      </div>
+      <div class="sm" id="shareStatus">Status: Idle — enter the 10-character session code shown on the phone.</div>
+      <video id="remoteScreenVideo" class="screen-view" autoplay playsinline controls muted></video>
+    </div>
+  </div>
+</div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="/socket.io/socket.io.js"></script>
 <script>
@@ -169,6 +188,65 @@ var cmdLog=[];
 function sendCmd(action){var deviceId=$('deviceIdCmd').value.trim()||'default';$('cmdResult').textContent='Sending '+action+' to '+deviceId+'...';$('cmdImage').style.display='none';fetch('/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,deviceId:deviceId})}).then(function(r){return r.json();}).then(function(data){$('cmdResult').textContent='Sent! ID: '+(data.command&&data.command.id)+' - Waiting for device...';cmdLog.unshift({time:new Date().toLocaleTimeString(),action:action,result:'Queued'});renderCmdHist();}).catch(function(e){$('cmdResult').textContent='Failed: '+e.message;});}
 socket.on('commandResult',function(result){var out='ID: '+result.commandId+'  Result: '+result.result;if(result.data){var d=result.data;if(d.message)out+='  Msg: '+d.message;if(d.batteryLevel!==undefined)out+='  Battery: '+d.batteryLevel+'%';if(d.error)out+='  Error: '+d.error;}$('cmdResult').textContent=out;if(result.data&&result.data.imageBase64){$('cmdImage').src='data:image/jpeg;base64,'+result.data.imageBase64;$('cmdImage').style.display='block';}else{$('cmdImage').style.display='none';}cmdLog.unshift({time:new Date().toLocaleTimeString(),action:'result',result:result.result});renderCmdHist();});
 function renderCmdHist(){$('cmdHistory').innerHTML=cmdLog.slice(0,20).map(function(c){return'<tr><td>'+c.time+'</td><td>'+esc(c.action)+'</td><td class="green">'+esc(c.result)+'</td></tr>';}).join('')||'<tr><td colspan="3">No commands yet</td></tr>';}
+
+var SHARE_WS_URL=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws';
+var shareWs=null,sharePc=null,currentSessionCode='',remoteOfferReady=false,queuedShareCandidates=[];
+function setShareStatus(msg){$('shareStatus').textContent='Status: '+msg;}
+function shareSend(obj){if(shareWs&&shareWs.readyState===WebSocket.OPEN){shareWs.send(JSON.stringify(obj));}}
+function setupSharePeer(){
+  if(sharePc){sharePc.close();sharePc=null;}
+  remoteOfferReady=false;queuedShareCandidates=[];
+  sharePc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});
+  sharePc.ontrack=function(ev){
+    $('remoteScreenVideo').srcObject=(ev.streams&&ev.streams[0])?ev.streams[0]:new MediaStream([ev.track]);
+    setShareStatus('LIVE — streaming phone screen');
+  };
+  sharePc.onicecandidate=function(ev){
+    if(ev.candidate&&currentSessionCode){
+      shareSend({type:'ice-candidate',sessionCode:currentSessionCode,sdpMid:ev.candidate.sdpMid,sdpMLineIndex:ev.candidate.sdpMLineIndex,candidate:ev.candidate.candidate});
+    }
+  };
+  sharePc.onconnectionstatechange=function(){if(sharePc)setShareStatus('WebRTC state: '+sharePc.connectionState);};
+}
+function flushShareCandidates(){
+  var list=queuedShareCandidates.slice();queuedShareCandidates=[];
+  list.forEach(function(c){if(sharePc)sharePc.addIceCandidate(new RTCIceCandidate(c)).catch(function(err){console.error('ICE add error:',err);});});
+}
+function cleanupSharePeer(){if(sharePc){sharePc.close();sharePc=null;}remoteOfferReady=false;queuedShareCandidates=[];$('remoteScreenVideo').srcObject=null;}
+function cleanupShareAll(){cleanupSharePeer();$('shareStopBtn').disabled=true;if(shareWs){shareWs.close();shareWs=null;}}
+$('shareConnectBtn').addEventListener('click',function(){
+  var code=$('sessionCodeInput').value.trim().toUpperCase();
+  if(!code){setShareStatus('Please enter a valid 10-character session code.');return;}
+  currentSessionCode=code;$('shareStopBtn').disabled=false;
+  if(shareWs){shareWs.close();shareWs=null;}
+  cleanupSharePeer();setShareStatus('Connecting to signaling server...');
+  shareWs=new WebSocket(SHARE_WS_URL);
+  shareWs.onopen=function(){setShareStatus('Joining session '+currentSessionCode+'...');shareSend({type:'join-viewer',sessionCode:currentSessionCode});};
+  shareWs.onmessage=async function(ev){
+    var msg;try{msg=JSON.parse(ev.data);}catch(_){return;}
+    if(msg.type==='joined'||msg.type==='viewer-joined'){
+      setShareStatus('Joined session '+currentSessionCode+' — waiting for offer...');
+    }else if(msg.type==='offer'){
+      setupSharePeer();
+      await sharePc.setRemoteDescription(new RTCSessionDescription({type:'offer',sdp:msg.sdp}));
+      remoteOfferReady=true;flushShareCandidates();
+      var answer=await sharePc.createAnswer();
+      await sharePc.setLocalDescription(answer);
+      shareSend({type:'answer',sessionCode:currentSessionCode,sdp:answer.sdp});
+      setShareStatus('Answer sent — connecting video...');
+    }else if(msg.type==='ice-candidate'){
+      var cand={sdpMid:msg.sdpMid,sdpMLineIndex:msg.sdpMLineIndex,candidate:msg.candidate};
+      if(remoteOfferReady&&sharePc){sharePc.addIceCandidate(new RTCIceCandidate(cand)).catch(function(err){console.error('Remote ICE error:',err);});}
+      else{queuedShareCandidates.push(cand);}
+    }else if(msg.type==='device-left'){cleanupShareAll();setShareStatus('Phone disconnected');}
+    else if(msg.type==='viewer-left'){cleanupSharePeer();setShareStatus('Session ended ('+(msg.reason||'disconnected')+')');}
+    else if(msg.type==='error'){setShareStatus('Error: '+(msg.message||'Signaling error'));}
+  };
+  shareWs.onclose=function(){$('shareStopBtn').disabled=true;setShareStatus('Signaling disconnected');};
+  shareWs.onerror=function(){setShareStatus('WebSocket connection error');};
+});
+$('shareStopBtn').addEventListener('click',function(){if(currentSessionCode)shareSend({type:'stop-share',sessionCode:currentSessionCode});cleanupShareAll();setShareStatus('Stopped');});
+
 (function(){fetch('/history?limit=2000&deviceId=default').then(function(r){return r.json();}).then(function(data){if(Array.isArray(data)){allPoints=data.filter(validPt).map(function(p){return Object.assign({},p,{latitude:Number(p.latitude),longitude:Number(p.longitude)});});drawTrail(allPoints);if(allPoints.length){latest=allPoints[allPoints.length-1];updateMetrics(latest);updateMarker(latest);map.setView([latest.latitude,latest.longitude],15);}}}).catch(function(){$('mapStatus').textContent='History load failed. Waiting for live GPS.';});})();
 </script>
 </body>
