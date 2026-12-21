@@ -20,7 +20,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 // बिना किसी पिन या कोड के डिफ़ॉल्ट चैनल
 const DEFAULT_DEVICE_ID = 'default-phone-a';
 
-// सर्वर को जिंदा रखने के लिए हेल्थ-चेक रूट (UptimeRobot आदि के लिए)
+// सर्वर को जिंदा रखने के लिए हेल्थ-चेक रूट
 app.get('/ping', (req, res) => res.status(200).send('ALIVE'));
 
 // ऑनलाइन डिवाइसों की लिस्ट रखने के लिए
@@ -41,7 +41,7 @@ io.on('connection', (socket) => {
     socket.emit('host-status', { online: onlineDevices.has(channelId), deviceId: channelId });
   });
 
-  // डिवाइस या कंट्रोलर का स्थायी (Persistent) रजिस्ट्रेशन (डिफ़ॉल्ट आईडी के साथ)
+  // डिवाइस या कंट्रोलर का स्थायी (Persistent) रजिस्ट्रेशन
   socket.on('register-device', ({ deviceId, role } = {}) => {
     const channelId = resolveChannel(deviceId);
     socket.deviceId = channelId;
@@ -78,13 +78,13 @@ io.on('connection', (socket) => {
     socket.to(channelId).emit('ice-candidate', { ...data, deviceId: channelId });
   });
 
-  // कंट्रोलर द्वारा वीडियो रिक्वेस्ट (बिना पिन के सीधा ट्रिगर)
+  // कंट्रोलर द्वारा वीडियो/ऑडियो/कैमरा लेंस रिक्वेस्ट
   socket.on('request-stream', (data = {}) => {
     const channelId = resolveChannel(data.deviceId || socket.deviceId);
-    socket.to(channelId).emit('start-stream', { deviceId: channelId });
+    socket.to(channelId).emit('start-stream', { ...data, deviceId: channelId });
   });
 
-  // डैशबोर्ड से भेजी गई कमांड (ऐप खोलना, सेटिंग्स/ऐप्स/स्टोरेज/लोकेशन/स्वाइप आदि)
+  // डैशबोर्ड से भेजी गई कमांड (ऐप खोलना, सेटिंग्स/ऐप्स/स्टोरेज/लोकेशन/स्वाइप/क्लिक आदि)
   socket.on('send_command', (payload = {}, ackCb) => {
     const channelId = resolveChannel(payload.deviceId || socket.deviceId);
     const cmd = {
@@ -109,7 +109,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // फ़ोन A से आने वाला स्टेटस / ऐप्स / सेटिंग्स / स्टोरेज डेटा
+  // फ़ोन A से आने वाला स्टेटस / ऐप्स / सेटिंग्स / स्टोरेज / स्नैपशॉट डेटा
   socket.on('device_status', (statusPayload = {}) => {
     const channelId = resolveChannel(statusPayload.deviceId || socket.deviceId);
     io.to(channelId).emit('device_status', statusPayload);
