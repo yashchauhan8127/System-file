@@ -32,7 +32,10 @@ io.on('connection', (socket) => {
     const channelId = resolveChannel(roomName);
     socket.deviceId = channelId;
     socket.join(channelId);
-    socket.emit('host-status', { online: onlineDevices.has(channelId), deviceId: channelId });
+
+    const hostOnline = onlineDevices.has(channelId);
+    console.log(`[ROOM] join-room | socket=${socket.id} | room=${channelId} | hostOnline=${hostOnline}`);
+    socket.emit('host-status', { online: hostOnline, deviceId: channelId });
   });
 
   socket.on('register-device', ({ deviceId, role } = {}) => {
@@ -40,6 +43,8 @@ io.on('connection', (socket) => {
     socket.deviceId = channelId;
     socket.role = role || 'controller';
     socket.join(channelId);
+
+    console.log(`[REG] socket=${socket.id} | role=${socket.role} | room=${channelId}`);
 
     if (socket.role === 'host') {
       onlineDevices.set(channelId, socket.id);
@@ -60,6 +65,11 @@ io.on('connection', (socket) => {
     const channel = data.channel === 'screen' ? 'screen' : 'camera';
     const signal = data.signal || data.offer || data.answer || data.candidate || data;
 
+    const roomSize = io.sockets.adapter.rooms.get(channelId)?.size || 0;
+    console.log(
+      `[SIG] ${eventName} | from=${socket.id} | role=${socket.role || 'unknown'} | room=${channelId} | peers=${roomSize} | ch=${channel}`
+    );
+
     socket.to(channelId).emit(eventName, {
       ...data,
       deviceId: channelId,
@@ -75,10 +85,15 @@ io.on('connection', (socket) => {
 
   socket.on('request-stream', (data = {}) => {
     const channelId = resolveChannel(data.deviceId || socket.deviceId);
+    const lens = data.lens === 'front' ? 'front' : 'back';
+    const audioOnly = Boolean(data.audioOnly);
+
+    console.log(`[STREAM] request-stream | from=${socket.id} | room=${channelId} | lens=${lens} | audioOnly=${audioOnly}`);
+
     socket.to(channelId).emit('start-stream', {
       deviceId: channelId,
-      lens: data.lens === 'front' ? 'front' : 'back',
-      audioOnly: Boolean(data.audioOnly)
+      lens,
+      audioOnly
     });
   });
 
@@ -92,6 +107,8 @@ io.on('connection', (socket) => {
       deviceId: channelId,
       timestamp: Date.now()
     };
+
+    console.log(`[CMD] ${action} | from=${socket.id} | room=${channelId} | cmdId=${cmd.cmdId}`);
 
     io.to(channelId).emit('phone-command', cmd);
     io.to(channelId).emit('device_status', {
@@ -115,6 +132,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    console.log('डिस्कनेक्ट हुआ:', socket.id, '| role:', socket.role || 'unknown');
     if (socket.role === 'host') {
       const channelId = resolveChannel(socket.deviceId);
       if (onlineDevices.get(channelId) === socket.id) {
