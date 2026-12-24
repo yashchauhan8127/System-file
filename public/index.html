@@ -165,7 +165,7 @@
     }
     .cam-top-zoom.visible { display: flex; }
     .cam-preview { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    #cameraVideo { width: 100%; height: 100%; object-fit: contain; display: none; }
+    #cameraVideo { width: 100%; height: 100%; object-fit: contain; display: none; background: #000; }
     .cam-bottom-bar {
       display: none;
       align-items: center;
@@ -336,6 +336,8 @@
 
     let screenPC = null;
     let cameraPC = null;
+    const pendingCandidates = { screen: [], camera: [] };
+
     let hostOnline = false;
     let phoneStreamActive = false;
     let activeTab = 'cmd';
@@ -544,7 +546,6 @@
     function switchCameraLens() { openCameraUI(activeCameraLens === 'front' ? 'back' : 'front'); }
     function toggleLiveCameraMode() { openCameraUI(activeCameraLens); }
 
-    // Pointer Drag -> swipe_norm, Short Tap -> click_norm
     let dragStart = null;
     screenContainer.addEventListener('pointerdown', (e) => {
       if (!isPhoneReady()) return;
@@ -585,23 +586,26 @@
 
     function createChannelPeerConnection(channel) {
       const pc = new RTCPeerConnection(rtcConfig);
+
       pc.ontrack = (event) => {
-        const stream = event.streams[0];
-        if (!stream) return;
+        console.log(`[RTC:${channel}] ontrack fired`, event.track.kind, event.streams);
+        const stream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
         phoneStreamActive = true;
         updateTopStatusBadge();
+
         if (channel === 'camera') {
           cameraVideo.srcObject = stream;
           cameraVideo.style.display = 'block';
           cmdPlaceholder.style.display = 'none';
-          cameraVideo.play().catch(() => {});
+          cameraVideo.play().catch((err) => console.warn('[RTC:camera] play() blocked:', err));
           statusText.innerText = "लाइव कैमरा चालू ✅";
         } else {
           screenVideo.srcObject = stream;
-          screenVideo.play().catch(() => {});
+          screenVideo.play().catch((err) => console.warn('[RTC:screen] play() blocked:', err));
           statusText.innerText = "लाइव स्क्रीन मिररिंग चालू ✅";
         }
       };
+
       pc.onicecandidate = (event) => {
         if (event.candidate) {
           socket.emit('ice-candidate', {
@@ -612,6 +616,20 @@
           });
         }
       };
+
+      pc.oniceconnectionstatechange = () => {
+        const st = pc.iceConnectionState;
+        console.log(`[RTC:${channel}] iceConnectionState = ${st}`);
+        if (st === 'checking') statusText.innerText = `स्ट्रीम (${channel}) कनेक्ट हो रही है...`;
+        else if (st === 'connected' || st === 'completed') statusText.innerText = `लाइव ${channel === 'camera' ? 'कैमरा' : 'स्क्रीन'} कनेक्टेड ✅`;
+        else if (st === 'failed') statusText.innerText = `❌ ${channel} ICE Failed (TURN/नेटवर्क चेक करें)`;
+        else if (st === 'disconnected') statusText.innerText = `⚠️ ${channel} स्ट्रीम डिस्कनेक्ट हुई`;
+      };
+
+      pc.onconnectionstatechange = () => {
+        console.log(`[RTC:${channel}] connectionState = ${pc.connectionState}`);
+      };
+
       return pc;
     }
 
@@ -713,22 +731,57 @@
     socket.on('offer', async (data) => {
       const channel = data.channel === 'screen' ? 'screen' : 'camera';
       const sig = data.signal || data.offer || data;
-      if (!sig || !sig.sdp) return;
-      const offerDesc = { type: sig.type || 'offer', sdp: sig.sdp };
-      const pc = channel === 'screen'
-        ? (screenPC && screenPC.close(), (screenPC = createChannelPeerConnection('screen')))
-        : (cameraPC && cameraPC.close(), (cameraPC = createChannelPeerConnection('camera')));
-      await pc.setRemoteDescription(new RTCSessionDescription(offerDesc));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      socket.emit('answer', { deviceId: DEVICE_ID, room: DEVICE_ID, channel, signal: answer });
+      if (!sig || !sig.sdp) {
+        console.warn(`[RTC:${channel}] offer missing SDP`, data);
+        return;
+      }
+
+      console.log(`[RTC:${channel}] offer received`);
+      try {
+        if (channel === 'screen') {
+          if (screenPC) screenPC.close();
+          screenPC = createChannelPeerConnection('screen');
+        } else {
+          if (cameraPC) cameraPC.close();
+          cameraPC = createChannelPeerConnection('camera');
+        }
+
+        const pc = channel === 'screen' ? screenPC : cameraPC;
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: sig.type || 'offer', sdp: sig.sdp }));
+
+        // Drain any ICE candidates that arrived before the offer
+        const queue = pendingCandidates[channel] || [];
+        while (queue.length > 0) {
+          const queuedCand = queue.shift();
+          await pc.addIceCandidate(new RTCIceCandidate(queuedCand)).catch((e) => console.warn(`[RTC:${channel}] queued ICE err:`, e));
+        }
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit('answer', { deviceId: DEVICE_ID, room: DEVICE_ID, channel, signal: answer });
+        console.log(`[RTC:${channel}] answer sent`);
+      } catch (err) {
+        console.error(`[RTC:${channel}] offer handling FAILED:`, err);
+        statusText.innerText = `❌ ${channel} offer error: ${err.message}`;
+      }
     });
 
     socket.on('ice-candidate', async (data) => {
       const channel = data.channel === 'screen' ? 'screen' : 'camera';
       const pc = channel === 'screen' ? screenPC : cameraPC;
       const cand = data.signal?.candidate || data.candidate;
-      if (pc && cand) await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      if (!cand) return;
+
+      if (!pc || !pc.remoteDescription) {
+        pendingCandidates[channel].push(cand);
+        return;
+      }
+
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch (err) {
+        console.warn(`[RTC:${channel}] addIceCandidate error:`, err);
+      }
     });
 
     function sendCommand(payload, label = '') {
