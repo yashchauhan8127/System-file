@@ -322,7 +322,8 @@
       transports: ["websocket", "polling"],
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 2000
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 6000
     });
 
     const screenContainer = document.getElementById('screenContainer');
@@ -337,6 +338,7 @@
     let screenPC = null;
     let cameraPC = null;
     const pendingCandidates = { screen: [], camera: [] };
+    const offerInFlight = { screen: false, camera: false };
 
     let hostOnline = false;
     let phoneStreamActive = false;
@@ -584,6 +586,16 @@
       dragStart = null;
     });
 
+    function attachStreamOnce(videoEl, stream, label) {
+      if (!videoEl || !stream) return;
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
+      if (videoEl.paused) {
+        videoEl.play().catch((err) => console.warn(`[RTC:${label}] play() blocked:`, err));
+      }
+    }
+
     function createChannelPeerConnection(channel) {
       const pc = new RTCPeerConnection(rtcConfig);
 
@@ -594,14 +606,12 @@
         updateTopStatusBadge();
 
         if (channel === 'camera') {
-          cameraVideo.srcObject = stream;
           cameraVideo.style.display = 'block';
           cmdPlaceholder.style.display = 'none';
-          cameraVideo.play().catch((err) => console.warn('[RTC:camera] play() blocked:', err));
+          attachStreamOnce(cameraVideo, stream, 'camera');
           statusText.innerText = "लाइव कैमरा चालू ✅";
         } else {
-          screenVideo.srcObject = stream;
-          screenVideo.play().catch((err) => console.warn('[RTC:screen] play() blocked:', err));
+          attachStreamOnce(screenVideo, stream, 'screen');
           statusText.innerText = "लाइव स्क्रीन मिररिंग चालू ✅";
         }
       };
@@ -736,20 +746,25 @@
         return;
       }
 
+      if (offerInFlight[channel]) {
+        console.log(`[RTC:${channel}] duplicate offer skipped while negotiating`);
+        return;
+      }
+      offerInFlight[channel] = true;
+
       console.log(`[RTC:${channel}] offer received`);
       try {
-        if (channel === 'screen') {
-          if (screenPC) screenPC.close();
-          screenPC = createChannelPeerConnection('screen');
-        } else {
-          if (cameraPC) cameraPC.close();
-          cameraPC = createChannelPeerConnection('camera');
+        let pc = channel === 'screen' ? screenPC : cameraPC;
+        const shouldRecreate = !pc || pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.iceConnectionState === 'failed';
+        if (shouldRecreate) {
+          if (pc) pc.close();
+          pc = createChannelPeerConnection(channel);
+          if (channel === 'screen') screenPC = pc;
+          else cameraPC = pc;
         }
 
-        const pc = channel === 'screen' ? screenPC : cameraPC;
         await pc.setRemoteDescription(new RTCSessionDescription({ type: sig.type || 'offer', sdp: sig.sdp }));
 
-        // Drain any ICE candidates that arrived before the offer
         const queue = pendingCandidates[channel] || [];
         while (queue.length > 0) {
           const queuedCand = queue.shift();
@@ -763,6 +778,8 @@
       } catch (err) {
         console.error(`[RTC:${channel}] offer handling FAILED:`, err);
         statusText.innerText = `❌ ${channel} offer error: ${err.message}`;
+      } finally {
+        offerInFlight[channel] = false;
       }
     });
 
