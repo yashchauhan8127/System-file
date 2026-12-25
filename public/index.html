@@ -339,6 +339,7 @@
     let cameraPC = null;
     const pendingCandidates = { screen: [], camera: [] };
     const offerInFlight = { screen: false, camera: false };
+    const lastOfferSdp = { screen: '', camera: '' };
 
     let hostOnline = false;
     let phoneStreamActive = false;
@@ -600,7 +601,6 @@
       const pc = new RTCPeerConnection(rtcConfig);
 
       pc.ontrack = (event) => {
-        console.log(`[RTC:${channel}] ontrack fired`, event.track.kind, event.streams);
         const stream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
         phoneStreamActive = true;
         updateTopStatusBadge();
@@ -629,15 +629,10 @@
 
       pc.oniceconnectionstatechange = () => {
         const st = pc.iceConnectionState;
-        console.log(`[RTC:${channel}] iceConnectionState = ${st}`);
         if (st === 'checking') statusText.innerText = `स्ट्रीम (${channel}) कनेक्ट हो रही है...`;
         else if (st === 'connected' || st === 'completed') statusText.innerText = `लाइव ${channel === 'camera' ? 'कैमरा' : 'स्क्रीन'} कनेक्टेड ✅`;
         else if (st === 'failed') statusText.innerText = `❌ ${channel} ICE Failed (TURN/नेटवर्क चेक करें)`;
         else if (st === 'disconnected') statusText.innerText = `⚠️ ${channel} स्ट्रीम डिस्कनेक्ट हुई`;
-      };
-
-      pc.onconnectionstatechange = () => {
-        console.log(`[RTC:${channel}] connectionState = ${pc.connectionState}`);
       };
 
       return pc;
@@ -661,6 +656,8 @@
         sendCommand({ action: 'get_apps_storage', includeSystem: false }, 'Sync Apps');
       } else {
         phoneStreamActive = false;
+        lastOfferSdp.screen = '';
+        lastOfferSdp.camera = '';
         screenVideo.srcObject = null;
         cameraVideo.srcObject = null;
         statusText.innerText = "फ़ोन ऑफलाइन है — ऐप चालू होने का इंतज़ार...";
@@ -750,19 +747,41 @@
         console.log(`[RTC:${channel}] duplicate offer skipped while negotiating`);
         return;
       }
-      offerInFlight[channel] = true;
 
+      let pc = channel === 'screen' ? screenPC : cameraPC;
+      const isSameActiveOffer =
+        pc &&
+        lastOfferSdp[channel] === sig.sdp &&
+        (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+
+      if (isSameActiveOffer) {
+        console.log(`[RTC:${channel}] duplicate offer ignored (already connected)`);
+        return;
+      }
+
+      offerInFlight[channel] = true;
       console.log(`[RTC:${channel}] offer received`);
+
       try {
-        let pc = channel === 'screen' ? screenPC : cameraPC;
-        const shouldRecreate = !pc || pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.iceConnectionState === 'failed';
+        const shouldRecreate =
+          !pc ||
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'closed' ||
+          pc.iceConnectionState === 'failed';
+
         if (shouldRecreate) {
           if (pc) pc.close();
           pc = createChannelPeerConnection(channel);
           if (channel === 'screen') screenPC = pc;
           else cameraPC = pc;
+          lastOfferSdp[channel] = '';
         }
 
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
+
+        lastOfferSdp[channel] = sig.sdp;
         await pc.setRemoteDescription(new RTCSessionDescription({ type: sig.type || 'offer', sdp: sig.sdp }));
 
         const queue = pendingCandidates[channel] || [];
@@ -776,6 +795,7 @@
         socket.emit('answer', { deviceId: DEVICE_ID, room: DEVICE_ID, channel, signal: answer });
         console.log(`[RTC:${channel}] answer sent`);
       } catch (err) {
+        lastOfferSdp[channel] = '';
         console.error(`[RTC:${channel}] offer handling FAILED:`, err);
         statusText.innerText = `❌ ${channel} offer error: ${err.message}`;
       } finally {
@@ -809,7 +829,7 @@
         return false;
       }
       setCommandBanner('sent', `Command sent • ${label || action}`);
-      socket.emit('send_command', { cmdId: `cmd_${Date.now()}`, deviceId: DEVICE_ID, ...payload });
+      socket.emit('send_command', { cmdId: `cmd_${Date.now()}`, deviceId: DEVICE_ID, room: DEVICE_ID, ...payload });
       return true;
     }
 
