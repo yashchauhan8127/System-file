@@ -1,13 +1,18 @@
 {
-  "name": "system-file-dashboard",
+  "name": "remote-device-control-server",
   "version": "1.0.0",
-  "private": true,
+  "description": "Socket.IO and WebRTC signaling server for Remote Device Control & Diagnostic Center",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "health": "node -e \"fetch('http://localhost:' + (process.env.PORT || 3000) + '/health').then(r=>r.json()).then(console.log)\""
   },
   "dependencies": {
-    "express": "^4.19.2",
-    "socket.io": "^4.7.5"
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
